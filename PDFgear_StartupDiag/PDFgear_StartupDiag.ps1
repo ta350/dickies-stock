@@ -41,7 +41,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$ScriptVersion = '1.0'
+$ScriptVersion = '1.1'
 
 # ------------------------------------------------------------
 # 共通
@@ -71,8 +71,9 @@ function Save-Text([string]$name, $content) {
     $content | Out-File -FilePath (Join-Path $OutDir $name) -Encoding UTF8 -Width 500
 }
 function Save-Csv([string]$name, $rows) {
-    if ($rows -and @($rows).Count -gt 0) {
-        $rows | Export-Csv -Path (Join-Path $OutDir $name) -NoTypeInformation -Encoding UTF8
+    $arr = @($rows | Where-Object { $null -ne $_ })
+    if ($arr.Count -gt 0) {
+        $arr | Export-Csv -Path (Join-Path $OutDir $name) -NoTypeInformation -Encoding UTF8
     }
 }
 function Ask-YesNo([string]$question) {
@@ -308,7 +309,7 @@ $net.Add("デフォルトゲートウェイ: " + $(if ($defRoute.Count) { ($defR
 
 $net.Add("")
 $net.Add("--- WinHTTP プロキシ ---")
-(netsh winhttp show proxy) | ForEach-Object { if ($_.Trim()) { $net.Add($_.Trim()) } }
+(cmd /c "chcp 437 >nul & netsh winhttp show proxy") | ForEach-Object { if ($_.Trim()) { $net.Add($_.Trim()) } }
 
 $inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
 $net.Add("")
