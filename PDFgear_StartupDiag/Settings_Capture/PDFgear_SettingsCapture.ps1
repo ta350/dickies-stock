@@ -19,6 +19,39 @@ $baseDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $OutDir = Join-Path $baseDir ("PDFgearSettings_{0}_{1}" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd_HHmmss'))
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $Pattern = 'pdf\s*gear|pdflauncher|pdfgear'
+. (Join-Path $baseDir 'PDFgearSqlite.ps1')
+$script:DbOk = $false
+try { Initialize-PgSqlite; $script:DbOk = $true }
+catch {
+    if ("$_" -match '193' -and [IntPtr]::Size -eq 8 -and -not $env:PG_WOW64) {
+        # PDFgear が 32bit 版の場合は 32bit PowerShell で再実行
+        $env:PG_WOW64 = '1'
+        Remove-Item $OutDir -Recurse -Force
+        & "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
+        exit
+    }
+    Write-Host "設定DBの読み取り準備に失敗しました (DB の差分は取得できません): $_" -ForegroundColor Yellow
+}
+$NoisyKeys = '^(AppLaunchCount|AppFileOpenCount|WINDOWLOCATION_.*|HistoryFiles|PageSizeZoom|DocumentCurrentPageNumber|PageStyle|AutoSaveFile|ID_.*)$'
+
+function Get-SharedHash([string]$p) {
+    try {
+        $fs = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite, Delete')
+        try { $sha = [Security.Cryptography.SHA1]::Create(); return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') }
+        finally { $fs.Dispose() }
+    } catch { return '' }
+}
+
+function Get-DbSnapshot {
+    $h = @{}
+    $db = Get-PgDbPath
+    if ($script:DbOk -and (Test-Path $db)) {
+        try { $d = [PgSqlite]::ReadConfigs($db); foreach ($k in $d.Keys) { $h[$k] = $d[$k] } }
+        catch { Write-Host "設定DBの読み取りエラー: $_" -ForegroundColor Yellow }
+    }
+    return $h
+}
+
 $TextExt = @('.json', '.xml', '.config', '.ini', '.txt', '.cfg', '.conf', '.settings', '.dat', '.yaml', '.yml', '.properties', '')
 
 function Get-Roots {
@@ -43,7 +76,7 @@ function Get-FileSnapshot($roots) {
     $snap = @{}
     foreach ($r in $roots) {
         Get-ChildItem $r -Recurse -File -Force | Where-Object { $_.Length -lt 20MB -and $_.FullName -notmatch '\\(Cache|Code Cache|GPUCache|blob_storage|EBWebView\\.*\\Cache)\\' } | ForEach-Object {
-            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA1).Hash
+            $h = Get-SharedHash $_.FullName
             $txt = $null
             if ($_.Length -lt 2MB -and ($TextExt -contains $_.Extension.ToLower())) {
                 $txt = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8
@@ -118,7 +151,9 @@ Write-Host "調査対象フォルダ:"; $roots | ForEach-Object { Write-Host "  
 $roots | Out-File (Join-Path $OutDir 'target_folders.txt') -Encoding UTF8
 
 Write-Host "変更前の状態を記録中..."
-$f1 = Get-FileSnapshot $roots; $r1 = Get-RegSnapshot; $i1 = Get-Inventory
+$f1 = Get-FileSnapshot $roots; $r1 = Get-RegSnapshot; $i1 = Get-Inventory; $d1 = Get-DbSnapshot
+$d1.GetEnumerator() | Sort-Object Name | Select-Object Name, Value | Export-Csv (Join-Path $OutDir 'pdfdata_configs_before.csv') -NoTypeInformation -Encoding UTF8
+Write-Host "  設定DBの項目数: $($d1.Count)"
 Save-Snapshot $f1 $r1 $i1 'before'
 $i1 | ForEach-Object { Write-Host "  $_" }
 
@@ -126,7 +161,7 @@ if ($InventoryOnly) { Stop-Transcript | Out-Null; exit 0 }
 
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Cyan
-Write-Host " 1. PDFgear を起動し、設定画面で「通知」「アップデート」関連を" -ForegroundColor Cyan
+Write-Host " 1. PDFgear を起動し、設定画面で「通知」「アップデート」関連 (必要なら他の項目も) を" -ForegroundColor Cyan
 Write-Host "    すべてオフにしてください (変更した項目をメモしておいてください)" -ForegroundColor Cyan
 Write-Host " 2. PDFgear を完全に閉じてください" -ForegroundColor Cyan
 Write-Host " 3. 終わったら Enter を押してください" -ForegroundColor Cyan
@@ -136,12 +171,27 @@ Start-Sleep -Seconds 3
 
 $roots2 = @($roots + (Get-Roots)) | Select-Object -Unique
 Write-Host "変更後の状態を記録中..."
-$f2 = Get-FileSnapshot $roots2; $r2 = Get-RegSnapshot; $i2 = Get-Inventory
+$f2 = Get-FileSnapshot $roots2; $r2 = Get-RegSnapshot; $i2 = Get-Inventory; $d2 = Get-DbSnapshot
+$d2.GetEnumerator() | Sort-Object Name | Select-Object Name, Value | Export-Csv (Join-Path $OutDir 'pdfdata_configs_after.csv') -NoTypeInformation -Encoding UTF8
 Save-Snapshot $f2 $r2 $i2 'after'
 
 # ---- 差分 ----
 $rep = New-Object System.Collections.Generic.List[string]
 $rep.Add("PDFgear 設定変更の差分  PC: $env:COMPUTERNAME  ユーザー: $env:USERDOMAIN\$env:USERNAME  $(Get-Date)")
+$rep.Add("")
+$rep.Add("■ PDFgear 設定DB (pdfdata.db の configs) の変化  ※設定画面の変更はここに出ます")
+if (-not $script:DbOk) { $rep.Add("  (DB を読み取れなかったため不明)") }
+$noisy = @()
+foreach ($k in ((@($d1.Keys) + @($d2.Keys)) | Select-Object -Unique | Sort-Object)) {
+    $a1 = $d1[$k]; $b1 = $d2[$k]
+    $line = $null
+    if (-not $d1.ContainsKey($k)) { $line = "  [追加] $k = $b1" }
+    elseif (-not $d2.ContainsKey($k)) { $line = "  [削除] $k (元の値: $a1)" }
+    elseif ($a1 -ne $b1) { $line = "  [変更] $k : $a1  →  $b1" }
+    if (-not $line) { continue }
+    if ($k -match $NoisyKeys) { $noisy += $k } else { $rep.Add(($line -replace "`r?`n", ' ')) }
+}
+if ($noisy.Count) { $rep.Add("  (自動で更新される値のため省略: $($noisy -join ', '))") }
 $rep.Add("")
 $rep.Add("■ ファイルの変化")
 $changedDir = Join-Path $OutDir 'changed_files'
